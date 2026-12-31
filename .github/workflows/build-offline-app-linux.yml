@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       debug_hitboxes:
-        description: Draw cyan outlines over the touch areas (untick for normal play)
+        description: Show a faint guide over the touch areas (thin lines between lanes)
         type: boolean
         default: true
 
@@ -1452,7 +1452,7 @@ jobs:
           print('checked: song browser and loader added once')
           __END_CHECK_SB__
 
-      - name: Touch hitboxes (gap-free note lanes and debug outlines)
+      - name: Touch hitboxes (five equal note lanes and a faint guide)
         run: |
           set -euo pipefail
           cd work
@@ -1473,15 +1473,14 @@ jobs:
             // TOUCH HITBOXES OF THE NOTE LANES.
             // The game's lane code belongs to the website, so nothing here guesses where the lanes are: once a song
             // starts, silent test taps (fret and strum are switched off meanwhile) measure which lane answers at
-            // each point. Each lane is then widened up to the middle of the gap with its neighbour, and the two outer
-            // lanes up to the screen edges. If the lanes cannot be measured, the game is left exactly as it was.
-            const HB_DEBUG = __HB_DEBUG__; // true: cyan outline over every touch area
+            // each point. Then the screen width is shared out as five equal columns (20% each, no space between
+            // them), one per lane, left to right. If the lanes cannot be measured, the game is left exactly as it was.
+            const HB_DEBUG = __HB_DEBUG__; // true: faint guide over the touch areas
             if (window.__hitbox) return;
             let api; // the game's own pointers / fret / strum (see API below), looked up once a song is on
             const HB = window.__hitbox = { map: null, key: '', tries: 0, wait: 0, note: '', popupAt: -1e9 };
             const ROWS = [0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.94, 0.98]; // lower part only, away from anything at the top
             const STEP = 4; // CSS px between test taps
-            const NAMES = ['VERDE', 'ROJO', 'AMARILLO', 'AZUL', 'NARANJA'];
 
             // pause menu, warnings and "song failed" pop-ups: hands off while one is on screen
             const popup = fn => function () { HB.popupAt = performance.now(); return fn.apply(this, arguments); };
@@ -1519,7 +1518,7 @@ jobs:
               return rows;
             }
 
-            function build(rows, W, H) { // the widened lanes, row by row
+            function build(rows, H) { // per measured row: the five lanes from left to right, each with a point it answers at
               const good = [];
               for (const row of rows) {
                 const seen = new Map();
@@ -1530,25 +1529,22 @@ jobs:
                 });
                 if (seen.size !== 5) continue;
                 const z = [...seen.values()].sort((p, q) => (p.a + p.b) - (q.a + q.b));
-                z.forEach((q, i) => {
-                  q.left = i ? (z[i - 1].b + q.a) / 2 : 0;
-                  q.right = i < 4 ? (q.b + z[i + 1].a) / 2 : W;
-                  const mid = (q.a + q.b) / 2; // a point that is known to answer for this lane, as near its middle as possible
+                z.forEach(q => {
+                  const mid = (q.a + q.b) / 2; // as near the middle of the lane as possible
                   let best = q.a;
                   row.lanes.forEach((l, k) => { const x = 1 + k * STEP; if (l === q.lane && Math.abs(x - mid) < Math.abs(best - mid)) best = x; });
                   q.cx = best;
                 });
-                good.push({ y: row.y, z, dead: row.lanes.filter(l => l < 0).length * STEP });
+                good.push({ y: row.y, z });
               }
               if (!good.length) return null;
               const half = H * 0.025;
-              return { W, rows: good, top: Math.max(0, good[0].y - half), bottom: Math.min(H, good[good.length - 1].y + half),
-                dead: Math.max(...good.map(g => g.dead)) };
+              return { rows: good, top: Math.max(0, good[0].y - half), bottom: Math.min(H, good[good.length - 1].y + half) };
             }
 
             const nearest = y => HB.map.rows.reduce((a, b) => Math.abs(b.y - y) < Math.abs(a.y - y) ? b : a);
 
-            // A touch in the widened area is handed to the game at a point of that lane which it does accept,
+            // A touch in one of the five columns is handed to the game at a point of that lane which it does accept,
             // so strum, chords and release all stay the game's own code.
             const moved = new Set();
             function forward(e) {
@@ -1556,13 +1552,14 @@ jobs:
               const down = e.type === 'pointerdown', end = e.type === 'pointerup' || e.type === 'pointercancel';
               if (down) {
                 moved.delete(e.pointerId);
-                if (!playing() || !HB.map || !HB.map.dead) return; // no dead spots: nothing to change
+                if (!playing() || !HB.map) return;
                 if (e.target !== cv && e.target !== document.body && e.target !== document.documentElement) return; // STAR POWER and other buttons keep their taps
               } else if (!moved.has(e.pointerId) || !HB.map) return;
               const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
               if (down && (y < HB.map.top || y > HB.map.bottom)) return;
               const held = end ? api.pointers.get(e.pointerId) : undefined; // on lifting, release the lane the game holds
-              const row = nearest(y), z = row.z.find(q => q.lane === held) || row.z.find(q => x < q.right) || row.z[4];
+              const column = Math.max(0, Math.min(4, Math.floor(x / r.width * 5))); // five columns of 20%
+              const row = nearest(y), z = row.z.find(q => q.lane === held) || row.z[column];
               if (down) moved.add(e.pointerId);
               if (end) moved.delete(e.pointerId);
               e.stopImmediatePropagation();
@@ -1571,40 +1568,29 @@ jobs:
             }
             ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(n => window.addEventListener(n, forward, { capture: true, passive: false }));
 
-            // ---------- the cyan outlines (they never take a touch) ----------
+            // ---------- the faint guide (it never takes a touch) ----------
             const layer = document.createElement('div');
             layer.id = 'ios-hitbox-debug';
             layer.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147482000;pointer-events:none;';
             let shown = '';
-            function rect(out, x, y, w, h, css, text) {
-              out.push('<div style="position:fixed;box-sizing:border-box;pointer-events:none;overflow:hidden;white-space:pre;text-align:center;' +
-                'font:700 9px -apple-system,Helvetica,sans-serif;color:#0ff;text-shadow:0 0 3px #000;left:' + x + 'px;top:' + y + 'px;width:' + w +
-                'px;height:' + h + 'px;' + css + '">' + (text || '') + '</div>');
+            const TINT = 'background:rgba(255,255,255,0.03);', LINE = 'border-left:1px solid rgba(255,255,255,0.18);';
+            function rect(out, x, y, w, h, css) {
+              out.push('<div style="position:fixed;box-sizing:border-box;pointer-events:none;left:' + x + 'px;top:' + y + 'px;width:' + w +
+                'px;height:' + h + 'px;' + css + '"></div>');
             }
-            const CYAN = 'border:2px solid rgb(0,255,255);background:rgba(0,255,255,0.15);';
             function paint() {
               const out = [], r = cv.getBoundingClientRect();
-              if (playing() && HB.map) {
-                const m = HB.map, gap = (m.bottom - m.top) / Math.max(1, m.rows.length);
-                // one box per lane; if the lanes change with height (a slanted fretboard) one box per measured row
-                const same = m.rows.every(g => g.z.every((q, i) => Math.abs(q.left - m.rows[0].z[i].left) <= STEP && q.lane === m.rows[0].z[i].lane));
-                (same ? [{ top: m.top, h: m.bottom - m.top, z: m.rows[0].z }] : m.rows.map((g, n) => ({ top: m.top + n * gap, h: gap, z: g.z }))).forEach((b, n) => {
-                  b.z.forEach(q => {
-                    rect(out, r.left + q.left, r.top + b.top, q.right - q.left, b.h, CYAN, n ? '' : NAMES[q.lane] + '\n' + Math.round(q.right - q.left) + ' px');
-                    rect(out, r.left + q.a, r.top + b.top + 3, q.b - q.a, b.h - 6, 'border:1px dashed rgba(255,255,255,0.7);'); // what the game answered to by itself
-                  });
-                  b.z.slice(1).forEach(q => rect(out, r.left + q.left - 1, r.top, 2, r.height, 'background:rgba(0,255,255,0.55);')); // lane dividers
-                });
-                rect(out, r.left, r.top + m.top - 14, r.width, 13, '', 'HITBOX  huecos originales: ' + Math.round(m.dead) + ' px');
-              } else if (playing() && HB.note) {
-                rect(out, r.left, r.top + r.height * 0.5, r.width, 13, '', HB.note);
-              } else if (mode === 'playing' && !playing()) {
-                rect(out, r.left, r.top + r.height * 0.5, r.width, 13, '', 'HITBOX en espera: men\u00fa o pausa en pantalla');
+              if (playing() && HB.map) { // the five lanes: one tint and four dividers
+                const top = r.top + HB.map.top, h = HB.map.bottom - HB.map.top;
+                rect(out, r.left, top, r.width, h, TINT);
+                for (let i = 1; i < 5; i++) rect(out, r.left + r.width * i / 5, top, 1, h, LINE);
               } else if (mode !== 'playing' && performance.now() - (window.__pillAt || 0) < 500) { // menus: the helper buttons, strum bar included
-                (window.__pillBtns || []).forEach(q => {
-                  const strum = q.b === 'strumbar';
-                  rect(out, r.left + q.x0, r.top + q.y0, q.x1 - q.x0, q.y1 - q.y0, CYAN, strum ? 'STRUM: ARRIBA | ABAJO' : '');
-                  if (strum) rect(out, r.left + (q.x0 + q.x1) / 2 - 1, r.top + q.y0, 2, q.y1 - q.y0, 'background:rgb(0,255,255);');
+                const list = window.__pillBtns || [];
+                list.forEach(q => {
+                  const x = r.left + q.x0, y = r.top + q.y0, w = q.x1 - q.x0, h = q.y1 - q.y0;
+                  rect(out, x, y, w, h, TINT);
+                  if (list.some(o => o.y0 === q.y0 && o.x0 < q.x0)) rect(out, x, y, 1, h, LINE); // between neighbours
+                  if (q.b === 'strumbar') rect(out, x + w / 2, y, 1, h, LINE); // left half up, right half down
                 });
               }
               const html = out.join('');
@@ -1624,7 +1610,7 @@ jobs:
                   if (!HB.map && HB.tries < 8 && --HB.wait <= 0 && !api.pointers.size) {
                     HB.tries++; HB.wait = 10; // try again in 2 s if it fails
                     const rows = probe(r);
-                    HB.map = rows && build(rows, r.width, r.height);
+                    HB.map = rows && build(rows, r.height);
                     HB.note = HB.map ? '' : 'HITBOX: no pude medir los carriles (juego sin cambios)';
                   }
                 }
@@ -1640,7 +1626,7 @@ jobs:
               print('WARNING: touch hitboxes not patched (page anchor found %d, lane listener found %d)' % (s.count(A), s.count(C)))
           else:
               open(p, 'w', encoding='utf-8').write(s.replace(C, API + C).replace(A, BLOCK + A))
-              print('patched: touch hitboxes (debug outlines %s)' % ('off' if os.environ.get('DEBUG_HITBOXES') == 'false' else 'on'))
+              print('patched: touch hitboxes (lane guide %s)' % ('off' if os.environ.get('DEBUG_HITBOXES') == 'false' else 'on'))
           __END_PATCH_HITBOX__
           python3 patch_hitbox.py site/index.html | tee patch_hitbox.log
           { echo; echo "## Touch hitboxes"; echo; sed 's/^/- /' patch_hitbox.log; } >> "$GITHUB_STEP_SUMMARY" || true
