@@ -759,12 +759,9 @@ jobs:
               'flex-direction:column;align-items:center;justify-content:center;text-align:center;line-height:1.05;' +
               'font:700 11px -apple-system,Helvetica,sans-serif;letter-spacing:0.4px;color:rgb(245,232,205);' +
               'background:rgba(24,18,14,0.88);border:1.5px solid rgba(236,214,170,0.45);' +
+              'right:calc(env(safe-area-inset-right,0px) + 16px);top:calc(env(safe-area-inset-top,0px) + 16px);' +
               '-webkit-user-select:none;user-select:none;touch-action:none;-webkit-tap-highlight-color:transparent;';
             b.innerHTML = '<span style="font-size:22px;line-height:1">&#9733;</span><span>STAR<br>POWER</span>';
-            const st = document.createElement('style'); // low on the left, level with the fret buttons: landscape and portrait
-            st.textContent = '#ios-star-power{left:calc(env(safe-area-inset-left,0px) + 16px);bottom:calc(env(safe-area-inset-bottom,0px) + 14%)}' +
-              '@media (max-aspect-ratio: 1/1){#ios-star-power{left:calc(env(safe-area-inset-left,0px) + 12px);bottom:calc(env(safe-area-inset-bottom,0px) + 19%)}}';
-            (document.head || document.documentElement).appendChild(st);
             (document.body || document.documentElement).appendChild(b);
             window.__starBtn = b;
             function key(type) {
@@ -777,22 +774,28 @@ jobs:
             }
             let held = false;
             function press(e) {
-              e.preventDefault(); e.stopPropagation(); // the tap belongs to the button, not to the note lanes
-              if (held) return; held = true;
-              b.style.background = 'rgba(120,96,40,0.95)'; b.style.borderColor = 'rgba(255,226,140,0.95)';
-              key('keydown');
+              try {
+                e.preventDefault(); e.stopPropagation(); // the tap belongs to the button, not to the note lanes
+                if (held) return; held = true;
+                b.style.background = 'rgba(120,96,40,0.95)'; b.style.borderColor = 'rgba(255,226,140,0.95)';
+                key('keydown');
+              } catch (err) { console.warn('star power press failed', err); }
             }
             function release(e) {
-              if (e) { e.preventDefault(); e.stopPropagation(); }
-              if (!held) return; held = false;
-              b.style.background = 'rgba(24,18,14,0.88)'; b.style.borderColor = 'rgba(236,214,170,0.45)';
-              key('keyup');
+              try {
+                if (e) { e.preventDefault(); e.stopPropagation(); }
+                if (!held) return; held = false;
+                b.style.background = 'rgba(24,18,14,0.88)'; b.style.borderColor = 'rgba(236,214,170,0.45)';
+                key('keyup');
+              } catch (err) { console.warn('star power release failed', err); }
             }
             ['pointerdown', 'touchstart', 'mousedown'].forEach(function (n) { b.addEventListener(n, press, { passive: false }); });
             ['pointerup', 'pointercancel', 'touchend', 'touchcancel', 'mouseup'].forEach(function (n) { b.addEventListener(n, release, { passive: false }); });
             setInterval(function () {
-              try { b.style.display = (mode === 'playing') ? 'flex' : 'none'; } catch (err) { b.style.display = 'none'; }
-            }, 200);
+              try { b.style.display = ((window.__touchPlaying === undefined ? mode === 'playing' : window.__touchPlaying) &&
+                (!window.__touchSettings || window.__touchSettings.starVisible !== false)) ? 'flex' : 'none'; }
+              catch (err) { b.style.display = 'none'; }
+            }, 500);
           } catch (e) { console.log('star power button off: ' + e); } })();
           """
           if s.count(A) != 1:
@@ -1470,33 +1473,90 @@ jobs:
 
           BLOCK = r"""
           (function () { try {
-            // TOUCH HITBOXES OF THE NOTE LANES.
-            // The game's lane code belongs to the website, so nothing here guesses where the lanes are: once a song
-            // starts, silent test taps (fret and strum are switched off meanwhile) measure which lane answers at
-            // each point. Then the screen width is shared out as five equal columns (20% each, no space between
-            // them), one per lane, left to right. If the lanes cannot be measured, the game is left exactly as it was.
-            const HB_DEBUG = __HB_DEBUG__; // true: faint guide over the touch areas
+            // Measure the player's actual fret area, not the whole screen (boss battles have a second neck).
+            const HB_DEBUG = __HB_DEBUG__;
             if (window.__hitbox) return;
-            let api; // the game's own pointers / fret / strum (see API below), looked up once a song is on
-            const HB = window.__hitbox = { map: null, key: '', tries: 0, wait: 0, note: '', popupAt: -1e9 };
-            const ROWS = [0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.94, 0.98]; // lower part only, away from anything at the top
-            const STEP = 4; // CSS px between test taps
+            let api;
+            const HB = window.__hitbox = { map: null, key: '', tries: 0, wait: 0, refreshAt: 0, popupAt: -1e9, wasPlaying: false };
+            const ROWS = [0.58, 0.68, 0.78, 0.88, 0.96];
+            const STEP = 12;
+            const STORE = 'gh3-touch-settings-v1';
+            const defaults = {
+              laneWidth: 100, laneHeight: 100, laneColor: '#ffffff',
+              fillVisible: HB_DEBUG, fillColor: '#31d6ff', fillOpacity: 15,
+              linesVisible: HB_DEBUG, lineColor: '#ffffff', lineOpacity: 30,
+              starX: 88, starY: 14, starSize: 68, starVisible: true
+            };
 
-            // pause menu, warnings and "song failed" pop-ups: hands off while one is on screen
+            function notify(message) {
+              try {
+                let toast = document.getElementById('ios-touch-error');
+                if (!toast) {
+                  toast = document.createElement('div');
+                  toast.id = 'ios-touch-error';
+                  toast.style.cssText = 'position:fixed;top:calc(env(safe-area-inset-top,0px) + 12px);left:50%;transform:translateX(-50%);' +
+                    'z-index:2147483647;max-width:88vw;padding:9px 13px;border-radius:9px;background:rgba(35,20,20,.94);' +
+                    'color:#fff;font:13px -apple-system,sans-serif;pointer-events:none;text-align:center;';
+                  (document.body || document.documentElement).appendChild(toast);
+                }
+                toast.textContent = message;
+                toast.style.display = 'block';
+                clearTimeout(toast.__hide);
+                toast.__hide = setTimeout(function () { try { toast.style.display = 'none'; } catch (_) {} }, 3200);
+              } catch (e) { console.warn('touch error notification unavailable', e); }
+            }
+            function reportFailure(message, source) {
+              try {
+                const text = String(message || '') + ' ' + String(source || '');
+                if (/\.(?:ogg|mp3|wav|m4a|aac|flac|chart|json|mid|midi|sng)(?:[?#\s]|$)|audio|chart/i.test(text))
+                  notify('No se pudo cargar un archivo de audio/chart; la canción podría estar incompleta.');
+              } catch (e) { console.warn('touch error handler failed', e); }
+            }
+            window.addEventListener('error', function (e) {
+              try {
+                const target = e.target;
+                reportFailure(e.message || 'resource load failed', e.filename || (target && (target.currentSrc || target.src || target.href)));
+              } catch (err) { console.warn('window error handler failed', err); }
+            }, true);
+            window.addEventListener('unhandledrejection', function (e) {
+              try {
+                const reason = e.reason;
+                reportFailure(reason && (reason.message || reason), reason && reason.stack);
+              } catch (err) { console.warn('rejection handler failed', err); }
+            });
+
+            function loadSettings() {
+              const cfg = Object.assign({}, defaults);
+              try {
+                const saved = JSON.parse(localStorage.getItem(STORE) || '{}');
+                Object.keys(defaults).forEach(function (k) { if (Object.prototype.hasOwnProperty.call(saved, k)) cfg[k] = saved[k]; });
+              } catch (e) { console.warn('touch settings could not be loaded', e); }
+              ['laneWidth', 'laneHeight', 'fillOpacity', 'lineOpacity', 'starX', 'starY', 'starSize'].forEach(function (k) {
+                const limits = { laneWidth: [40, 100], laneHeight: [40, 100], fillOpacity: [0, 100], lineOpacity: [0, 100], starX: [5, 95], starY: [5, 95], starSize: [40, 120] }[k];
+                const value = Number(cfg[k]);
+                cfg[k] = Math.max(limits[0], Math.min(limits[1], Number.isFinite(value) ? value : defaults[k]));
+              });
+              ['laneColor', 'fillColor', 'lineColor'].forEach(function (k) { if (!/^#[0-9a-f]{6}$/i.test(cfg[k])) cfg[k] = defaults[k]; });
+              ['fillVisible', 'linesVisible', 'starVisible'].forEach(function (k) { cfg[k] = cfg[k] !== false; });
+              return cfg;
+            }
+            const cfg = window.__touchSettings = loadSettings();
+
             const popup = fn => function () { HB.popupAt = performance.now(); return fn.apply(this, arguments); };
-            try { drawPause = popup(drawPause); drawPanel = popup(drawPanel); drawFailed = popup(drawFailed); } catch (e) {}
+            try { drawPause = popup(drawPause); drawPanel = popup(drawPanel); drawFailed = popup(drawFailed); }
+            catch (e) { console.warn('pause state tracking unavailable', e); }
             const playing = () => mode === 'playing' && performance.now() - HB.popupAt > 300;
 
             function send(type, x, y, id, from) {
               const e = new PointerEvent(type, { bubbles: true, cancelable: true, composed: true, pointerId: id,
                 pointerType: from ? from.pointerType : 'touch', isPrimary: from ? from.isPrimary : true,
-                button: from ? from.button : 0, buttons: from ? from.buttons : (type === 'pointerdown' ? 1 : 0),
+                button: from ? from.button : 0, buttons: type === 'pointerdown' ? 1 : 0,
                 clientX: x, clientY: y });
               e.__hb = true;
               cv.dispatchEvent(e);
             }
 
-            function probe(r) { // which lane answers at each test point (-1: none, a dead spot)
+            function probe(r) {
               let hit = -1;
               const restore = api.swap(function (lane, down) { if (down) hit = lane; }, function () {});
               const rows = [];
@@ -1504,12 +1564,12 @@ jobs:
                 cv.setPointerCapture = cv.releasePointerCapture = function () {};
                 let id = 990000;
                 for (const f of ROWS) {
+                  if (!playing()) return null;
                   const row = { y: r.height * f, lanes: [] };
                   for (let x = 1; x < r.width; x += STEP) {
                     hit = -1; id++;
                     try { send('pointerdown', r.left + x, r.top + row.y, id); send('pointerup', r.left + x, r.top + row.y, id); }
                     finally { api.pointers.delete(id); }
-                    if (mode !== 'playing') return null;
                     row.lanes.push(Number.isInteger(hit) && hit >= 0 && hit <= 4 ? hit : -1);
                   }
                   rows.push(row);
@@ -1517,107 +1577,291 @@ jobs:
               } finally { restore(); delete cv.setPointerCapture; delete cv.releasePointerCapture; }
               return rows;
             }
+            function safeProbe(r) {
+              try { return probe(r); }
+              catch (e) {
+                HB.tries = 3;
+                console.warn('touch hitbox measurement failed; keeping original controls', e);
+                notify('No se pudieron medir los trastes; controles táctiles originales activos.');
+                return null;
+              }
+            }
 
-            function build(rows, H) { // per measured row: the five lanes from left to right, each with a point it answers at
+            function build(rows, H) {
               const good = [];
               for (const row of rows) {
                 const seen = new Map();
-                row.lanes.forEach((l, i) => {
-                  if (l < 0) return;
-                  const x = 1 + i * STEP, z = seen.get(l);
-                  if (z) z.b = x; else seen.set(l, { lane: l, a: x, b: x });
+                row.lanes.forEach(function (lane, i) {
+                  if (lane < 0) return;
+                  const x = 1 + i * STEP, points = seen.get(lane) || [];
+                  points.push(x); seen.set(lane, points);
                 });
                 if (seen.size !== 5) continue;
-                const z = [...seen.values()].sort((p, q) => (p.a + p.b) - (q.a + q.b));
-                z.forEach(q => {
-                  const mid = (q.a + q.b) / 2; // as near the middle of the lane as possible
-                  let best = q.a;
-                  row.lanes.forEach((l, k) => { const x = 1 + k * STEP; if (l === q.lane && Math.abs(x - mid) < Math.abs(best - mid)) best = x; });
-                  q.cx = best;
-                });
-                good.push({ y: row.y, z });
+                const lanes = Array.from(seen.entries()).map(function (entry) {
+                  const points = entry[1], mid = (points[0] + points[points.length - 1]) / 2;
+                  return { lane: entry[0], cx: mid, left: points[0], right: points[points.length - 1] };
+                }).sort(function (a, b) { return a.cx - b.cx; });
+                if (new Set(lanes.map(function (q) { return q.lane; })).size !== 5) continue;
+                const left = Math.max(0, lanes[0].left - STEP / 2), right = Math.min(HB.width, lanes[4].right + STEP / 2);
+                if (right <= left) continue;
+                good.push({ y: row.y, left: left, right: right, lanes: lanes });
               }
               if (!good.length) return null;
               const half = H * 0.025;
-              return { rows: good, top: Math.max(0, good[0].y - half), bottom: Math.min(H, good[good.length - 1].y + half) };
+              return { rows: good, width: HB.width, top: Math.max(0, good[0].y - half), bottom: Math.min(H, good[good.length - 1].y + half) };
             }
-
             const nearest = y => HB.map.rows.reduce((a, b) => Math.abs(b.y - y) < Math.abs(a.y - y) ? b : a);
 
-            // A touch in one of the five columns is handed to the game at a point of that lane which it does accept,
-            // so strum, chords and release all stay the game's own code.
-            const moved = new Set();
-            function forward(e) {
-              if (e.__hb) return;
-              const down = e.type === 'pointerdown', end = e.type === 'pointerup' || e.type === 'pointercancel';
-              if (down) {
-                moved.delete(e.pointerId);
-                if (!playing() || !HB.map) return;
-                if (e.target !== cv && e.target !== document.body && e.target !== document.documentElement) return; // STAR POWER and other buttons keep their taps
-              } else if (!moved.has(e.pointerId) || !HB.map) return;
-              const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
-              if (down && (y < HB.map.top || y > HB.map.bottom)) return;
-              const held = end ? api.pointers.get(e.pointerId) : undefined; // on lifting, release the lane the game holds
-              const column = Math.max(0, Math.min(4, Math.floor(x / r.width * 5))); // five columns of 20%
-              const row = nearest(y), z = row.z.find(q => q.lane === held) || row.z[column];
-              if (down) moved.add(e.pointerId);
-              if (end) moved.delete(e.pointerId);
-              e.stopImmediatePropagation();
-              if (e.cancelable) e.preventDefault();
-              send(e.type, r.left + z.cx, r.top + row.y, e.pointerId, e);
+            function hitAt(x, y) {
+              if (!HB.map) return null;
+              const h = (HB.map.bottom - HB.map.top) * cfg.laneHeight / 100;
+              const top = (HB.map.top + HB.map.bottom - h) / 2;
+              if (y < top || y > top + h) return null;
+              const row = nearest(y), width = row.right - row.left;
+              if (x < row.left || x > row.right || width <= 0) return null;
+              const index = Math.min(4, Math.floor((x - row.left) / width * 5));
+              const laneWidth = width / 5 * cfg.laneWidth / 100;
+              const center = row.left + width * (index + 0.5) / 5;
+              if (Math.abs(x - center) > laneWidth / 2) return null;
+              return { row: row, lane: row.lanes[index], y: row.y };
             }
-            ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(n => window.addEventListener(n, forward, { capture: true, passive: false }));
 
-            // ---------- the faint guide (it never takes a touch) ----------
+            // Keep each pointer independent. A lane change is a real release followed by a new press.
+            const active = new Map(), touchLinks = new Map();
+            function swallow(e) { e.stopImmediatePropagation(); if (e.cancelable) e.preventDefault(); }
+            function forward(e) {
+              try {
+                if (e.__hb) return;
+                const down = e.type === 'pointerdown', end = e.type === 'pointerup' || e.type === 'pointercancel';
+                const moving = e.type === 'pointermove';
+                const prior = active.get(e.pointerId);
+                if (down) {
+                  if (!playing() || !HB.map || (e.target !== cv && e.target !== document.body && e.target !== document.documentElement)) return;
+                } else if (!prior || !HB.map) return;
+                const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+                if (down) {
+                  const next = hitAt(x, y);
+                  if (!next) return;
+                  swallow(e);
+                  active.set(e.pointerId, { lane: next.lane.lane, row: next.row, x: x, y: y, type: e.pointerType });
+                  send('pointerdown', r.left + next.lane.cx, r.top + next.row.y, e.pointerId, e);
+                  return;
+                }
+                swallow(e);
+                if (end) {
+                  active.delete(e.pointerId);
+                  const old = prior.lane === null ? null : prior.row.lanes.find(function (q) { return q.lane === prior.lane; });
+                  if (old) send('pointerup', r.left + old.cx, r.top + prior.row.y, e.pointerId, e);
+                  touchLinks.forEach(function (id, touchId) { if (id === e.pointerId) touchLinks.delete(touchId); });
+                  return;
+                }
+                if (moving) {
+                  prior.x = x; prior.y = y;
+                  if (!playing()) {
+                    const old = prior.lane === null ? null : prior.row.lanes.find(function (q) { return q.lane === prior.lane; });
+                    if (old) send('pointerup', r.left + old.cx, r.top + prior.row.y, e.pointerId, e);
+                    active.delete(e.pointerId);
+                    return;
+                  }
+                  const next = hitAt(x, y);
+                  if (next && next.lane.lane === prior.lane) { prior.row = next.row; return; }
+                  const old = prior.lane === null ? null : prior.row.lanes.find(function (q) { return q.lane === prior.lane; });
+                  if (old) send('pointerup', r.left + old.cx, r.top + prior.row.y, e.pointerId, e);
+                  if (!next) { prior.lane = null; return; }
+                  prior.lane = next.lane.lane; prior.row = next.row;
+                  send('pointerdown', r.left + next.lane.cx, r.top + next.row.y, e.pointerId, e);
+                }
+              } catch (err) { console.warn('touch forwarding failed', err); }
+            }
+            ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(function (n) {
+              window.addEventListener(n, forward, { capture: true, passive: false });
+            });
+            window.addEventListener('touchmove', function (e) {
+              try {
+                if (!e.changedTouches || !active.size) return;
+                Array.prototype.forEach.call(e.changedTouches, function (touch) {
+                  let id = touchLinks.get(touch.identifier), prior = id === undefined ? null : active.get(id);
+                  if (!prior) {
+                    let nearestId = null, distance = Infinity;
+                    active.forEach(function (p, key) {
+                      if (p.type !== 'touch' || Array.from(touchLinks.values()).indexOf(key) !== -1) return;
+                      const d = Math.hypot(p.x - touch.clientX, p.y - touch.clientY);
+                      if (d < distance) { distance = d; nearestId = key; }
+                    });
+                    id = nearestId; prior = id === null ? null : active.get(id);
+                    if (prior) touchLinks.set(touch.identifier, id);
+                  }
+                  if (!prior) return;
+                  forward({ type: 'pointermove', pointerId: id, pointerType: 'touch', isPrimary: true, button: 0,
+                    clientX: touch.clientX, clientY: touch.clientY, target: e.target, cancelable: e.cancelable,
+                    preventDefault: function () { e.preventDefault(); }, stopImmediatePropagation: function () { e.stopImmediatePropagation(); } });
+                });
+              } catch (err) { console.warn('touchmove handling failed', err); }
+            }, { capture: true, passive: false });
+
             const layer = document.createElement('div');
             layer.id = 'ios-hitbox-debug';
             layer.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147482000;pointer-events:none;';
             let shown = '';
-            const TINT = 'background:rgba(255,255,255,0.03);', LINE = 'border-left:1px solid rgba(255,255,255,0.18);';
+            function rgba(hex, alpha) {
+              const value = parseInt(hex.slice(1), 16);
+              return 'rgba(' + (value >> 16) + ',' + ((value >> 8) & 255) + ',' + (value & 255) + ',' + (alpha / 100) + ')';
+            }
             function rect(out, x, y, w, h, css) {
-              out.push('<div style="position:fixed;box-sizing:border-box;pointer-events:none;left:' + x + 'px;top:' + y + 'px;width:' + w +
-                'px;height:' + h + 'px;' + css + '"></div>');
+              out.push('<div style="position:fixed;box-sizing:border-box;pointer-events:none;left:' + x + 'px;top:' + y +
+                'px;width:' + w + 'px;height:' + h + 'px;' + css + '"></div>');
             }
             function paint() {
-              const out = [], r = cv.getBoundingClientRect();
-              if (playing() && HB.map) { // the five lanes: one tint and four dividers
-                const top = r.top + HB.map.top, h = HB.map.bottom - HB.map.top;
-                rect(out, r.left, top, r.width, h, TINT);
-                for (let i = 1; i < 5; i++) rect(out, r.left + r.width * i / 5, top, 1, h, LINE);
-              } else if (mode !== 'playing' && performance.now() - (window.__pillAt || 0) < 500) { // menus: the helper buttons, strum bar included
-                const list = window.__pillBtns || [];
-                list.forEach(q => {
-                  const x = r.left + q.x0, y = r.top + q.y0, w = q.x1 - q.x0, h = q.y1 - q.y0;
-                  rect(out, x, y, w, h, TINT);
-                  if (list.some(o => o.y0 === q.y0 && o.x0 < q.x0)) rect(out, x, y, 1, h, LINE); // between neighbours
-                  if (q.b === 'strumbar') rect(out, x + w / 2, y, 1, h, LINE); // left half up, right half down
-                });
-              }
-              const html = out.join('');
-              if (html === shown) return;
-              shown = html; layer.innerHTML = html;
-              if (!layer.parentNode) (document.body || document.documentElement).appendChild(layer);
+              try {
+                const out = [], r = cv.getBoundingClientRect();
+                if (playing() && HB.map) {
+                  const h = (HB.map.bottom - HB.map.top) * cfg.laneHeight / 100;
+                  const top = r.top + (HB.map.top + HB.map.bottom - h) / 2;
+                  const row = nearest(HB.map.top + h / 2), width = row.right - row.left;
+                  for (let i = 0; i < 5; i++) {
+                    const laneWidth = width / 5 * cfg.laneWidth / 100, x = r.left + row.left + width * (i + 0.5) / 5 - laneWidth / 2;
+                    let css = '';
+                    if (cfg.fillVisible && cfg.fillOpacity > 0) css += 'background:' + rgba(cfg.fillColor, cfg.fillOpacity) + ';';
+                    css += 'border:1px solid ' + rgba(cfg.laneColor, 35) + ';';
+                    rect(out, x, top, laneWidth, h, css);
+                  }
+                  if (cfg.linesVisible && cfg.lineOpacity > 0) {
+                    const line = 'background:' + rgba(cfg.lineColor, cfg.lineOpacity) + ';';
+                    for (let i = 1; i < 5; i++) rect(out, r.left + row.left + width * i / 5, top, 1, h, line);
+                  }
+                } else if (mode !== 'playing' && performance.now() - (window.__pillAt || 0) < 500) {
+                  const list = window.__pillBtns || [];
+                  list.forEach(function (q) {
+                    const x = r.left + q.x0, y = r.top + q.y0, w = q.x1 - q.x0, h = q.y1 - q.y0;
+                    if (cfg.fillVisible && cfg.fillOpacity > 0) rect(out, x, y, w, h, 'background:' + rgba(cfg.fillColor, cfg.fillOpacity) + ';');
+                    if (cfg.linesVisible && cfg.lineOpacity > 0 && list.some(function (o) { return o.y0 === q.y0 && o.x0 < q.x0; }))
+                      rect(out, x, y, 1, h, 'background:' + rgba(cfg.lineColor, cfg.lineOpacity) + ';');
+                    if (q.b === 'strumbar' && cfg.linesVisible && cfg.lineOpacity > 0)
+                      rect(out, x + w / 2, y, 1, h, 'background:' + rgba(cfg.lineColor, cfg.lineOpacity) + ';');
+                  });
+                }
+                const html = out.join('');
+                if (html !== shown) { shown = html; layer.innerHTML = html; }
+                if (!layer.parentNode) (document.body || document.documentElement).appendChild(layer);
+              } catch (e) { console.warn('hitbox guide paint failed', e); }
             }
 
-            setInterval(function () {
+            const button = document.createElement('button');
+            button.id = 'ios-hitbox-settings-button';
+            button.type = 'button'; button.textContent = 'Ajustes Hitbox'; button.title = 'Ajustes Hitbox';
+            button.style.cssText = 'position:fixed;right:calc(env(safe-area-inset-right,0px) + 10px);bottom:calc(env(safe-area-inset-bottom,0px) + 10px);' +
+              'z-index:2147483001;padding:7px 10px;border:1px solid rgba(255,255,255,.35);border-radius:9px;' +
+              'background:rgba(0,0,0,.55);color:#fff;font:12px -apple-system,sans-serif;opacity:.78;touch-action:manipulation;';
+            const panel = document.createElement('div');
+            panel.id = 'ios-hitbox-settings';
+            panel.style.cssText = 'display:none;position:fixed;right:8px;bottom:48px;z-index:2147483002;width:min(340px,90vw);' +
+              'max-height:75vh;overflow:auto;box-sizing:border-box;padding:12px;border:1px solid rgba(255,255,255,.3);border-radius:12px;' +
+              'background:rgba(18,20,26,.97);color:#fff;font:13px -apple-system,sans-serif;touch-action:pan-y;';
+            panel.innerHTML = '<strong>Ajustes Hitbox</strong><div style="display:grid;grid-template-columns:1fr auto;gap:9px;align-items:center;margin-top:10px">' +
+              '<label for="hb-width">Ancho de carril</label><input id="hb-width" type="range" min="40" max="100">' +
+              '<label for="hb-height">Alto de carriles</label><input id="hb-height" type="range" min="40" max="100">' +
+              '<label for="hb-lane-color">Color teclas / trastes</label><input id="hb-lane-color" type="color">' +
+              '<label for="hb-fill-visible">Relleno visible</label><input id="hb-fill-visible" type="checkbox">' +
+              '<label for="hb-fill-color">Color del relleno</label><input id="hb-fill-color" type="color">' +
+              '<label for="hb-fill-opacity">Intensidad relleno (0-100%)</label><input id="hb-fill-opacity" type="range" min="0" max="100">' +
+              '<label for="hb-lines-visible">Líneas guía visibles</label><input id="hb-lines-visible" type="checkbox">' +
+              '<label for="hb-line-color">Color de las líneas</label><input id="hb-line-color" type="color">' +
+              '<label for="hb-line-opacity">Intensidad líneas (0-100%)</label><input id="hb-line-opacity" type="range" min="0" max="100">' +
+              '<label for="hb-star-visible">Botón Star Power visible</label><input id="hb-star-visible" type="checkbox">' +
+              '<label for="hb-star-x">Posición X Star Power</label><input id="hb-star-x" type="range" min="5" max="95">' +
+              '<label for="hb-star-y">Posición Y Star Power</label><input id="hb-star-y" type="range" min="5" max="95">' +
+              '<label for="hb-star-size">Tamaño Star Power (px)</label><input id="hb-star-size" type="range" min="40" max="120"></div>' +
+              '<div style="display:flex;gap:8px;margin-top:12px"><button id="hb-reset" type="button">Restaurar valores por defecto</button>' +
+              '<button id="hb-close" type="button">Cerrar</button></div>';
+            (document.body || document.documentElement).appendChild(button);
+            (document.body || document.documentElement).appendChild(panel);
+            function applySettings() {
+              try {
+                const star = window.__starBtn;
+                if (star) {
+                  star.style.left = cfg.starX + '%'; star.style.right = 'auto';
+                  star.style.top = cfg.starY + '%'; star.style.bottom = 'auto';
+                  star.style.transform = 'translate(-50%,-50%)';
+                  star.style.width = star.style.height = cfg.starSize + 'px';
+                  star.style.display = playing() && cfg.starVisible ? 'flex' : 'none';
+                }
+                paint();
+              } catch (e) { console.warn('could not apply touch settings', e); }
+            }
+            function saveSettings() {
+              try { localStorage.setItem(STORE, JSON.stringify(cfg)); }
+              catch (e) { notify('No se pudieron guardar los ajustes en este dispositivo.'); console.warn('touch settings save failed', e); }
+              applySettings();
+            }
+            function syncControls() {
+              try {
+                const values = { 'hb-width': 'laneWidth', 'hb-height': 'laneHeight', 'hb-lane-color': 'laneColor',
+                  'hb-fill-visible': 'fillVisible', 'hb-fill-color': 'fillColor', 'hb-fill-opacity': 'fillOpacity',
+                  'hb-lines-visible': 'linesVisible', 'hb-line-color': 'lineColor', 'hb-line-opacity': 'lineOpacity',
+                  'hb-star-visible': 'starVisible', 'hb-star-x': 'starX', 'hb-star-y': 'starY', 'hb-star-size': 'starSize' };
+                Object.keys(values).forEach(function (id) {
+                  const el = panel.querySelector('#' + id), value = cfg[values[id]];
+                  if (el.type === 'checkbox') el.checked = !!value; else el.value = value;
+                });
+              } catch (e) { console.warn('could not update touch controls', e); }
+            }
+            const controlKeys = { 'hb-width': 'laneWidth', 'hb-height': 'laneHeight', 'hb-lane-color': 'laneColor',
+              'hb-fill-visible': 'fillVisible', 'hb-fill-color': 'fillColor', 'hb-fill-opacity': 'fillOpacity',
+              'hb-lines-visible': 'linesVisible', 'hb-line-color': 'lineColor', 'hb-line-opacity': 'lineOpacity',
+              'hb-star-visible': 'starVisible', 'hb-star-x': 'starX', 'hb-star-y': 'starY', 'hb-star-size': 'starSize' };
+            Object.keys(controlKeys).forEach(function (id) {
+              panel.querySelector('#' + id).addEventListener('input', function (e) {
+                try { cfg[controlKeys[id]] = e.target.type === 'checkbox' ? e.target.checked : (e.target.type === 'color' ? e.target.value : Number(e.target.value)); saveSettings(); }
+                catch (err) { console.warn('touch settings change failed', err); }
+              });
+            });
+            button.addEventListener('click', function (e) { try { e.preventDefault(); e.stopPropagation(); panel.style.display = panel.style.display === 'none' ? 'block' : 'none'; } catch (err) { console.warn(err); } });
+            panel.querySelector('#hb-close').addEventListener('click', function () {
+              try { panel.style.display = 'none'; } catch (e) { console.warn('could not close touch settings', e); }
+            });
+            panel.querySelector('#hb-reset').addEventListener('click', function () {
+              try { Object.keys(defaults).forEach(function (k) { cfg[k] = defaults[k]; }); syncControls(); saveSettings(); }
+              catch (e) { console.warn('touch settings reset failed', e); }
+            });
+            ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'click', 'keydown', 'keyup'].forEach(function (name) {
+              panel.addEventListener(name, function (e) { try { e.stopPropagation(); } catch (err) { console.warn(err); } }, { passive: true });
+            });
+            syncControls();
+
+            function tick() {
               try {
                 api = window.__laneApi;
-                if (mode !== 'playing' && !HB.map) { HB.key = ''; HB.note = ''; } // measuring failed: try again next song
-                if (playing() && !api) HB.note = 'HITBOX: no encontr\u00e9 los carriles (juego sin cambios)';
-                else if (playing()) {
+                const activeNow = playing();
+                window.__touchPlaying = activeNow;
+                if (activeNow && !HB.wasPlaying) HB.refreshAt = 0;
+                HB.wasPlaying = activeNow;
+                if (!playing() && !HB.map) { HB.key = ''; HB.tries = 0; HB.wait = 0; }
+                if (playing() && !api) console.warn('HITBOX: lane API unavailable');
+                else if (playing() && api) {
                   const r = cv.getBoundingClientRect(), key = Math.round(r.width) + 'x' + Math.round(r.height);
-                  if (HB.key !== key) { HB.key = key; HB.map = null; HB.tries = 0; HB.wait = 2; HB.note = ''; } // new song size or rotation
-                  if (!HB.map && HB.tries < 8 && --HB.wait <= 0 && !api.pointers.size) {
-                    HB.tries++; HB.wait = 10; // try again in 2 s if it fails
-                    const rows = probe(r);
+                  HB.width = r.width;
+                  if (HB.key !== key) { HB.key = key; HB.map = null; HB.tries = 0; HB.wait = 1; HB.refreshAt = 0; }
+                  if (!HB.map && HB.tries < 3 && --HB.wait <= 0 && !api.pointers.size) {
+                    HB.tries++; HB.wait = 6;
+                    const rows = safeProbe(r);
                     HB.map = rows && build(rows, r.height);
-                    HB.note = HB.map ? '' : 'HITBOX: no pude medir los carriles (juego sin cambios)';
+                    HB.refreshAt = performance.now() + 8000;
+                    if (!HB.map && HB.tries === 3) notify('No se pudieron medir los trastes; controles táctiles originales activos.');
+                  } else if (HB.map && performance.now() >= HB.refreshAt && !api.pointers.size) {
+                    HB.refreshAt = performance.now() + 8000;
+                    const rows = safeProbe(r), refreshed = rows && build(rows, r.height);
+                    if (refreshed) HB.map = refreshed;
                   }
                 }
-              } catch (e) { HB.tries = 8; HB.note = 'HITBOX apagado: ' + e.message; console.log(HB.note); }
-              try { if (HB_DEBUG) paint(); } catch (e) {}
-            }, 200);
-          } catch (e) { console.log('touch hitboxes off: ' + e); } })();
+                button.style.display = playing() ? 'none' : 'block';
+                if (playing()) panel.style.display = 'none';
+                paint();
+                applySettings();
+              } catch (e) { console.warn('touch hitbox update failed', e); }
+              setTimeout(tick, playing() ? 350 : 900);
+            }
+            tick();
+          } catch (e) { console.error('touch hitboxes/settings unavailable', e); } })();
           """
 
           BLOCK = BLOCK.replace('__HB_DEBUG__', 'false' if os.environ.get('DEBUG_HITBOXES') == 'false' else 'true')
